@@ -1,4 +1,5 @@
 import type { AgentId, AgentTask, TaskResult } from '@apex/core';
+import { APEX_FORWARD_EVENT_TYPES, ApexWebhookEmitter } from './apex-webhook.js';
 import type { SqlExecutor } from './sql.js';
 
 /** Envelope carried internally, with the lease token needed to ack/nack/heartbeat. */
@@ -140,18 +141,32 @@ export type ApexEventType =
  * adding a sixth agent does not require touching the other five.
  */
 export class EventBus {
-  constructor(private readonly db: SqlExecutor) {}
+  constructor(
+    private readonly db: SqlExecutor,
+    private readonly apexWebhook: ApexWebhookEmitter = new ApexWebhookEmitter(),
+  ) {}
 
   async publish(
     type: ApexEventType,
     source: AgentId | 'orchestrator',
     detail: Record<string, unknown>,
   ): Promise<void> {
-    await this.db.query(`INSERT INTO agent_events (event_type, source, detail) VALUES ($1, $2, $3)`, [
-      type,
-      `apex.${source}`,
-      JSON.stringify(detail),
-    ]);
+    const rows = await this.db.query<{ id: string | number }>(
+      `INSERT INTO agent_events (event_type, source, detail) VALUES ($1, $2, $3) RETURNING id`,
+      [type, `apex.${source}`, JSON.stringify(detail)],
+    );
+    const sourceEventId = String(rows[0]?.id ?? '');
+
+    // Persist first. Apex delivery is best-effort and must never undo or
+    // delay the local evidence/event record.
+    if (sourceEventId && APEX_FORWARD_EVENT_TYPES.has(type)) {
+      void this.apexWebhook.emit({
+        sourceEventId,
+        eventType: type,
+        source: `apex.${source}`,
+        detail,
+      });
+    }
   }
 
   async publishBatch(
