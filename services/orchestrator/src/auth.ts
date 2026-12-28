@@ -34,15 +34,18 @@ declare module 'fastify' {
 }
 
 export class Authenticator {
-  private readonly auth: Auth;
+  private authClient: Auth | null = null;
 
-  constructor() {
-    const app = getApps()[0] ?? initializeApp({ credential: applicationDefault() });
-    this.auth = getAuth(app);
+  private auth(): Auth {
+    if (!this.authClient) {
+      const app = getApps()[0] ?? initializeApp({ credential: applicationDefault() });
+      this.authClient = getAuth(app);
+    }
+    return this.authClient;
   }
 
   async verify(token: string): Promise<Principal> {
-    const decoded = await this.auth.verifyIdToken(token);
+    const decoded = await this.auth().verifyIdToken(token);
 
     const claimed = decoded.roles as unknown;
     const roles = Array.isArray(claimed) ? claimed.filter((r): r is Role => (ROLES as string[]).includes(r)) : [];

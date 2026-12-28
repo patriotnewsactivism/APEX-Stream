@@ -1,4 +1,5 @@
-import { buildServerParts, config, log } from './server.js';
+import { loadConfig } from './config.js';
+import { buildServerParts, log } from './server.js';
 
 /**
  * Entry point. Listens on a port and runs the Beast-run expiry sweep
@@ -23,6 +24,7 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
   process.on('SIGINT', () => void shutdown('SIGINT'));
 
+  const config = loadConfig();
   await app.listen({ port: config.PORT, host: '0.0.0.0' });
   log.info('orchestrator listening', { port: config.PORT, env: config.APEX_ENV });
 }

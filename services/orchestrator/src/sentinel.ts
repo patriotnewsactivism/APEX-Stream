@@ -32,6 +32,11 @@ export function readSentinelConfig(env: NodeJS.ProcessEnv = process.env): Sentin
 export class SentinelLauncher {
   private readonly jobs: JobsClient;
   private readonly executions: ExecutionsClient;
+  /** Serialises launch() so two concurrent callers cannot both observe a free slot. */
+  private launchChain: Promise<unknown> = Promise.resolve();
+  /** Names reserved after a successful RunJob, covering listExecutions lag. */
+  private readonly activeExecutions = new Set<string>();
+  private pendingLaunches = 0;
 
   constructor(
     private readonly config: SentinelLaunchConfig,
@@ -50,6 +55,15 @@ export class SentinelLauncher {
     watchMinutes: number;
     segmentSeconds?: number;
   }): Promise<{ executionName: string | null; reason: string | null }> {
+    return this.withLaunchLock(() => this.launchExclusive(input));
+  }
+
+  private async launchExclusive(input: {
+    runId: string;
+    sourceId: string;
+    watchMinutes: number;
+    segmentSeconds?: number;
+  }): Promise<{ executionName: string | null; reason: string | null }> {
     const running = await this.runningCount();
     // A hard ceiling here as well as in Sentinel's own watchUntil logic: a
     // bug that dispatches a hundred watches should cost one execution, not a
@@ -58,52 +72,69 @@ export class SentinelLauncher {
       return { executionName: null, reason: `already watching ${running} streams; stop one before starting another` };
     }
 
-    const [operation] = await this.jobs.runJob({
-      name: this.config.jobName,
-      overrides: {
-        taskCount: 1,
-        containerOverrides: [
-          {
-            env: [
-              { name: 'APEX_RUN_ID', value: input.runId },
-              { name: 'APEX_SOURCE_ID', value: input.sourceId },
-              { name: 'APEX_WATCH_MINUTES', value: String(input.watchMinutes) },
-              { name: 'APEX_SEGMENT_SECONDS', value: String(input.segmentSeconds ?? 30) },
-            ],
-          },
-        ],
-      },
-    });
+    this.pendingLaunches++;
+    try {
+      const [operation] = await this.jobs.runJob({
+        name: this.config.jobName,
+        overrides: {
+          taskCount: 1,
+          containerOverrides: [
+            {
+              env: [
+                { name: 'APEX_RUN_ID', value: input.runId },
+                { name: 'APEX_SOURCE_ID', value: input.sourceId },
+                { name: 'APEX_WATCH_MINUTES', value: String(input.watchMinutes) },
+                { name: 'APEX_SEGMENT_SECONDS', value: String(input.segmentSeconds ?? 30) },
+              ],
+            },
+          ],
+        },
+      });
 
-    // The Execution resource is created synchronously as part of accepting
-    // the RunJob request -- well before the watch itself finishes, which can
-    // take hours -- so the operation's metadata should already carry its
-    // name without waiting on operation.promise(). Not verified against a
-    // live project: if metadata comes back empty instead, the fallback below
-    // picks up the execution this call just created (listExecutions is
-    // sorted by creation time, descending).
-    const metadata = operation.metadata as protos.google.cloud.run.v2.IExecution | null | undefined;
-    const executionName = metadata?.name ?? (await this.newestExecutionName());
+      // The Execution resource is created synchronously as part of accepting
+      // the RunJob request -- well before the watch itself finishes, which can
+      // take hours -- so the operation's metadata should already carry its
+      // name without waiting on operation.promise(). Not verified against a
+      // live project: if metadata comes back empty instead, the fallback below
+      // picks up the execution this call just created (listExecutions is
+      // sorted by creation time, descending).
+      const metadata = operation.metadata as protos.google.cloud.run.v2.IExecution | null | undefined;
+      const executionName = metadata?.name ?? (await this.newestExecutionName());
 
-    if (!executionName) {
-      this.log.error('sentinel launch failed', { jobName: this.config.jobName });
-      return { executionName: null, reason: 'Cloud Run did not report the new execution name' };
+      if (!executionName) {
+        this.log.error('sentinel launch failed', { jobName: this.config.jobName });
+        return { executionName: null, reason: 'Cloud Run did not report the new execution name' };
+      }
+
+      this.activeExecutions.add(executionName);
+      this.log.info('sentinel watch launched', {
+        executionName, sourceId: input.sourceId, watchMinutes: input.watchMinutes,
+      });
+      return { executionName, reason: null };
+    } finally {
+      this.pendingLaunches--;
     }
-
-    this.log.info('sentinel watch launched', {
-      executionName, sourceId: input.sourceId, watchMinutes: input.watchMinutes,
-    });
-    return { executionName, reason: null };
   }
 
   async stop(executionName: string, reason = 'operator stopped the watch'): Promise<void> {
     await this.executions.cancelExecution({ name: executionName });
+    this.activeExecutions.delete(executionName);
     this.log.info('sentinel watch stopped', { executionName, reason });
   }
 
   async runningCount(): Promise<number> {
     const [executions] = await this.executions.listExecutions({ parent: this.config.jobName });
-    return executions.filter((e) => !e.completionTime).length;
+    const listed = executions.filter((e) => !e.completionTime).length;
+    return Math.max(listed, this.activeExecutions.size) + this.pendingLaunches;
+  }
+
+  private withLaunchLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.launchChain.then(fn, fn);
+    this.launchChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private async newestExecutionName(): Promise<string | null> {

@@ -77,6 +77,8 @@ npm run dashboard:dev
 
 Node >= 20 is required.
 
+Set `DASHBOARD_ORIGIN` to the dashboard's exact origin before exposing the API to a browser. Optional Apex forwarding uses `APEX_INGEST_WEBHOOK_URL` and `APEX_INGEST_WEBHOOK_SECRET`; leave both unset to keep APEX-Stream independent of Apex.
+
 ## Release guardrails
 
 See [`docs/PRODUCTION_OPERATIONS.md`](docs/PRODUCTION_OPERATIONS.md). The short version is: never guess a Cloud Run target, never use the main APEX `apex` service for this repository, never restore placeholder AWS resource IDs as a production fix, and never claim the fleet is healthy from the database-only health response.

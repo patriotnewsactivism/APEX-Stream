@@ -1,23 +1,36 @@
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import { createExecutor, EventBus } from '@apex/agent-runtime';
 import { rootLogger } from '@apex/core';
-import { loadConfig } from './config.js';
+import { loadConfig, parseDashboardOrigins, type Config } from './config.js';
 import { AuditWriter, Database } from './db.js';
 import { Authenticator, bearerFrom } from './auth.js';
 import { Dispatcher } from './dispatcher.js';
 import { BeastController } from './beast.js';
 import { registerRoutes } from './routes/index.js';
 
-const config = loadConfig();
-const log = rootLogger.child({ service: 'orchestrator', env: config.APEX_ENV });
+const log = rootLogger.child({ service: 'orchestrator' });
 
 export interface BuiltServer {
   app: FastifyInstance;
   db: Database;
   beast: BeastController;
+}
+
+export function corsOriginOption(config: Config): false | string[] {
+  const origins = parseDashboardOrigins(config.DASHBOARD_ORIGIN);
+  return origins.length > 0 ? origins : false;
+}
+
+export function isBeastRateLimitPath(url: string): boolean {
+  const path = url.split('?')[0] ?? '';
+  return path === '/api/beast' || path.startsWith('/api/beast/');
+}
+
+export function rateLimitMaxFor(config: Config, req: FastifyRequest): number {
+  return isBeastRateLimitPath(req.url) ? config.BEAST_RATE_LIMIT_MAX : config.RATE_LIMIT_MAX;
 }
 
 /**
@@ -28,6 +41,7 @@ export interface BuiltServer {
  * `app.inject()` in tests without a real socket.
  */
 export async function buildServerParts(): Promise<BuiltServer> {
+  const config = loadConfig();
   const executor = await createExecutor();
   const db = new Database(executor);
   const audit = new AuditWriter(db);
@@ -54,18 +68,23 @@ export async function buildServerParts(): Promise<BuiltServer> {
 
   await app.register(helmet, { contentSecurityPolicy: false });
   await app.register(cors, {
-    origin: config.DASHBOARD_ORIGIN === '*' ? true : config.DASHBOARD_ORIGIN.split(','),
+    // Credentialed CORS must name explicit origins. Reflecting `*` would let
+    // any site make authenticated browser calls, so missing/`*` fails closed.
+    origin: corsOriginOption(config),
     credentials: true,
   });
   await app.register(rateLimit, {
-    max: 300,
+    max: (req) => rateLimitMaxFor(config, req),
     timeWindow: '1 minute',
     // Beast activation is expensive; throttle it far harder than reads.
-    keyGenerator: (req) => `${req.ip}:${req.url.startsWith('/api/beast') ? 'beast' : 'general'}`,
+    keyGenerator: (req) => `${req.ip}:${isBeastRateLimitPath(req.url) ? 'beast' : 'general'}`,
+    allowList: (req) => req.method === 'OPTIONS',
   });
 
   // Authenticate everything except health and the OPTIONS preflight.
-  app.addHook('onRequest', async (request, reply) => {
+  // preHandler runs after the per-route rate-limit onRequest hook, so
+  // unauthenticated floods are still counted against the correct bucket.
+  app.addHook('preHandler', async (request, reply) => {
     if (request.method === 'OPTIONS' || request.url === '/health') return;
     const token = bearerFrom(request);
     if (!token) {
@@ -101,7 +120,6 @@ export async function buildServerParts(): Promise<BuiltServer> {
 
   await registerRoutes(app, { config, db, audit, dispatcher, beast, log });
 
-
   return { app, db, beast };
 }
 
@@ -111,4 +129,5 @@ export async function buildServer(): Promise<FastifyInstance> {
   return app;
 }
 
-export { config, log };
+export { log };
+export { loadConfig };

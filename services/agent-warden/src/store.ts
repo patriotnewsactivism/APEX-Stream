@@ -1,4 +1,5 @@
 import pg from 'pg';
+import { parseEnvBoolean } from '@apex/core';
 import { loadDatabaseCaBundle } from '@apex/agent-runtime';
 import type { Classification } from './classify.js';
 
@@ -50,10 +51,9 @@ export class WardenStore {
       connectionString,
       max: 5,
       statement_timeout: 20_000,
-      ssl:
-        process.env.DATABASE_CA_REQUIRED === 'false'
-          ? undefined
-          : { rejectUnauthorized: true, ca: loadDatabaseCaBundle(process.env.DATABASE_CA_BUNDLE_PATH) },
+      ssl: parseEnvBoolean(process.env.DATABASE_CA_REQUIRED, true)
+        ? { rejectUnauthorized: true, ca: loadDatabaseCaBundle(process.env.DATABASE_CA_BUNDLE_PATH) }
+        : undefined,
       application_name: 'apex-warden',
     });
   }

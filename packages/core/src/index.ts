@@ -8,3 +8,4 @@ export * from './security/rbac.js';
 export * from './security/crypto.js';
 export * from './observability/logger.js';
 export * from './agents.js';
+export * from './env.js';

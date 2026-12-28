@@ -22,6 +22,11 @@ export async function createExecutor(env: NodeJS.ProcessEnv = process.env): Prom
   if (!env.DATABASE_URL) {
     throw new Error('set DATABASE_URL');
   }
+  const { parseEnvBoolean } = await import('@apex/core');
   const { PgExecutor } = await import('./sql-pg.js');
-  return new PgExecutor(env.DATABASE_URL, env.DATABASE_CA_REQUIRED !== 'false', env.DATABASE_CA_BUNDLE_PATH);
+  return new PgExecutor(
+    env.DATABASE_URL,
+    parseEnvBoolean(env.DATABASE_CA_REQUIRED, true),
+    env.DATABASE_CA_BUNDLE_PATH,
+  );
 }
